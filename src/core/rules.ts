@@ -70,9 +70,25 @@ export function getInitialBellFocus(level: LevelDefinition): { row: number; col:
   return { row: Math.floor(level.rows / 2), col: Math.floor(level.cols / 2) };
 }
 
+export function syncBellFocus(board: SimBoard): void {
+  if (!board.isNight) return;
+  // ONLY true when the tray itself has no unlocked front-row cats (empty tray or button-locked tail),
+  // NEVER when cushions are simply full!
+  const trayBlockedOrEmpty = board.trayColumns.every((col) => col.length === 0 || !col[0].unlocked);
+  board.bellFocus = resolveActiveBellFocus(
+    board.cells,
+    board.rows,
+    board.cols,
+    board.cushions,
+    board.bellFocus,
+    board.dog,
+    trayBlockedOrEmpty
+  );
+}
+
 export function createSimBoard(level: LevelDefinition, maxCushions?: number): SimBoard {
   const slots = maxCushions ?? level.defaultCushions ?? 3;
-  return {
+  const board: SimBoard = {
     rows: level.rows,
     cols: level.cols,
     cells: cloneCells(level.cells),
@@ -86,6 +102,8 @@ export function createSimBoard(level: LevelDefinition, maxCushions?: number): Si
     angryDuration: level.angryDuration ?? (level.id >= 21 ? 2 : 1),
     bellFocus: getInitialBellFocus(level),
   };
+  syncBellFocus(board);
+  return board;
 }
 
 export function getCell(
@@ -219,10 +237,14 @@ export function getNightLitExposedColors(board: SimBoard): Set<YarnColorId> {
   return colors;
 }
 
-export function isTrayCatColorVisible(board: SimBoard, row: number, color: YarnColorId): boolean {
+/**
+ * In Night Mode, front-row cats (row === 0) faintly show their moonlit color so players
+ * can reason without blind guessing, while ALL back-row cats (row >= 1) and all unlit
+ * embroidery stitches remain completely hidden!
+ */
+export function isTrayCatColorVisible(board: SimBoard, row: number, _color: YarnColorId): boolean {
   if (!board.isNight) return true;
-  if (row > 0) return false;
-  return getNightLitExposedColors(board).has(color);
+  return row === 0;
 }
 
 /**
@@ -267,28 +289,13 @@ export function getExposedCells(
 }
 
 /**
- * Returns exposed cells that a specific cat on a cushion is legally allowed to pull right now:
- * - Respects color match
- * - Respects Angry lockout (angry cats refuse to wake up!)
- * - Respects Strict Knotted Yarn rule (Lv21+: knotted cell requires cat.remaining >= 2)
- * - Respects Night Mode bell illumination (2.0 + 0.5 * cats)
+ * PURE READ-ONLY QUERY (zero side effects!):
+ * Returns exposed cells that a specific cat on a cushion is legally allowed to pull right now.
+ * Never mutates board.bellFocus!
  */
-export function getPullableCellsForCat(board: SimBoard, cat: CatEntity): GridCell[] {
+export function getPullableCellsForCat(board: Readonly<SimBoard>, cat: Readonly<CatEntity>): GridCell[] {
   if (cat.remaining <= 0) return [];
   if (cat.state === 'angry' || cat.angryTurnsLeft > 0) return [];
-
-  if (board.isNight) {
-    const trayEmpty = board.trayColumns.every((col) => col.length === 0);
-    board.bellFocus = resolveActiveBellFocus(
-      board.cells,
-      board.rows,
-      board.cols,
-      board.cushions,
-      board.bellFocus,
-      board.dog,
-      trayEmpty
-    );
-  }
 
   const exposed = getExposedCells(board.cells, board.rows, board.cols, board.dog, cat.color);
   return exposed.filter((cell) => {
@@ -539,18 +546,7 @@ export function executeSinglePullStep(board: SimBoard): PullStepResult | null {
       board.dog
     );
 
-    if (board.isNight) {
-      const trayEmpty = board.trayColumns.every((col) => col.length === 0);
-      board.bellFocus = resolveActiveBellFocus(
-        board.cells,
-        board.rows,
-        board.cols,
-        board.cushions,
-        board.bellFocus,
-        board.dog,
-        trayEmpty
-      );
-    }
+    syncBellFocus(board);
 
     return {
       cushionIndex: i,
@@ -636,6 +632,9 @@ export function placeTrayCatOnCushion(
     dogScared = true;
   }
 
+  // Update Night Mode bell focus cleanly during state mutation (since occupiedCushions changed!)
+  syncBellFocus(board);
+
   return { ok: true, placed, dogScared };
 }
 
@@ -688,10 +687,10 @@ export function finalizeTurnSleepStates(
     }
   }
 
-  // If the tray is completely empty (no more placement turns can ever occur to advance angry timers),
-  // calm down remaining angry cats so the final exposed stitch isn't unfairly trapped!
-  const trayEmpty = board.trayColumns.every((col) => col.length === 0);
-  if (trayEmpty) {
+  // If the tray itself has no unlocked front-row cats left (empty tray or only button-locked tail)
+  // while empty cushions still exist, calm down remaining angry cats so they can finish!
+  const trayBlockedOrEmpty = board.trayColumns.every((col) => col.length === 0 || !col[0].unlocked);
+  if (trayBlockedOrEmpty && board.cushions.some((c) => c === null)) {
     for (const cat of board.cushions) {
       if (cat && cat.remaining > 0 && (cat.state === 'angry' || cat.angryTurnsLeft > 0)) {
         cat.angryTurnsLeft = 0;
@@ -702,14 +701,16 @@ export function finalizeTurnSleepStates(
     }
   }
 
+  // Sync Night Mode bell focus after turn sleep/angry updates
+  syncBellFocus(board);
+
   return { newlyAngryIds, cooledDownIds };
 }
 
 /**
  * Resolves all immediate chain-reaction pulls on cushions synchronously,
- * applies sleeping/angry transitions, AND FIXES THE ANGRY-COOLDOWN HANG BUG:
- * If any cat cooled down from angry -> sleeping and can NOW pull, automatically
- * runs the follow-up pull chain so cushions can NEVER freeze in 'playing' when full!
+ * applies sleeping/angry transitions, and restarts pulls if any cat cooled down
+ * or was newly illuminated by bell focus drift!
  */
 export function resolveTurnSync(
   board: SimBoard,
@@ -726,12 +727,12 @@ export function resolveTurnSync(
     pulledIds.add(step.catId);
   }
 
-  // Phase 2: Age sleeping & angry cats at end of placement turn
-  const { newlyAngryIds, cooledDownIds } = finalizeTurnSleepStates(board, placedIds, pulledIds);
+  // Phase 2: Age sleeping & angry cats at end of placement turn + sync bell focus
+  const { newlyAngryIds } = finalizeTurnSleepStates(board, placedIds, pulledIds);
 
-  // Phase 3 (BUG FIX!): If any cat just finished angry cooldown and can now pull,
+  // Phase 3: If any cat just finished angry cooldown or got illuminated by bell drift and can NOW pull,
   // restart the pull chain immediately without re-aging sleep turns!
-  if (cooledDownIds.length > 0 && hasAnyPullableCatOnCushions(board)) {
+  if (hasAnyPullableCatOnCushions(board)) {
     while (true) {
       const step = executeSinglePullStep(board);
       if (!step) break;
@@ -742,6 +743,7 @@ export function resolveTurnSync(
         cat.state = 'sleeping';
       }
     }
+    syncBellFocus(board);
   }
 
   return { pulls, newlyAngryIds };

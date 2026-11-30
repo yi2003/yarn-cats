@@ -9,10 +9,11 @@ import {
   isCellExposed,
 } from './rules';
 import {
-  runLookaheadPlayer,
   runRulePlayer,
+  simulateNoisyGreedy,
   simulateNoisySmart,
   simulateRandomPlay,
+  simulateVisibleLookahead3,
   solveLevel,
 } from './solver';
 import type {
@@ -32,14 +33,14 @@ export function getTargetColorCount(levelId: number): 3 | 4 | 5 | 6 {
 }
 
 /**
- * Smooth Cushion Progression (v4):
+ * Smooth Cushion Progression (v5):
  * - Lv 1-10: 3 cushions
- * - Lv 11-15: 4 cushions (with 2 trap cats!)
- * - Lv 16-60: 3 cushions (bridges cleanly into Chapter 2 without a cliff at Lv21!)
+ * - Lv 11-17: 4 cushions (extended through Lv 17 for smoother ramp!)
+ * - Lv 18-60: 3 cushions
  */
 export function getDefaultCushions(levelId: number): 3 | 4 {
   if (levelId <= 10) return 3;
-  if (levelId <= 15) return 4;
+  if (levelId <= 17) return 4;
   return 3;
 }
 
@@ -130,11 +131,11 @@ function buildTrapLayeredCells(
   const exposedColors = colors.slice(0, exposedCount);
   const buriedColors = colors.slice(exposedCount);
 
-  // On Lv 11+ (when exposedCount >= 2): designate 1-3 exposed colors as APPETITE TRAP COLORS
+  // From Lv 6+ (when exposedCount >= 2): designate exposedColors[1..] as APPETITE TRAP COLORS
   // (only 2-3 stitches on Ring 0, rest buried in Ring 2-3!)
   const trapColors: YarnColorId[] =
-    levelId >= 11 && exposedColors.length >= 2
-      ? exposedColors.slice(1) // exposedColors[0] is the main peelable crust; exposedColors[1..] are traps!
+    levelId >= 6 && exposedColors.length >= 2
+      ? exposedColors.slice(1)
       : [];
 
   const cells: GridCell[] = [];
@@ -566,8 +567,9 @@ export function buildCandidateLevel(
   }
 
   // Ensure trapColors have enough big-appetite cats (capacity 6-8):
-  // If only 1 trapColor exists (Lv 11-20, 4 colors), form TWO 6-8 cats so 2 front-row traps are always available!
-  const neededBigPerTrap = trapColors.length === 1 && opts.levelId >= 11 ? 2 : 1;
+  // If only 1 trapColor exists (Lv 6-20, 4 colors), form TWO 6-8 cats so 2 front-row traps are available!
+  // Lv 6 is a 1-trap transition; Lv 7+ still need two big trap cats when only 1 trapColor exists.
+  const neededBigPerTrap = trapColors.length === 1 && opts.levelId >= 7 ? 2 : 1;
   for (const tc of trapColors) {
     let bigCount = cats.filter((c) => c.spec.color === tc && c.spec.capacity >= 6 && c.spec.capacity <= 9).length;
     let guard = 0;
@@ -913,185 +915,348 @@ export function buildCandidateLevel(
 }
 
 /**
- * Smooth multi-bot ensemble targets per band (anti-overfitting!):
- * - Evaluates with 4 distinct bots: greedy, smart, noisySmart (30 stochastic trials), and lookahead3 (3-ply planner)
- * - Plus uniform random playout floor (never 0% random on Daily or unfair Night walls!)
+ * Smooth multi-bot ensemble targets per band (v5):
+ * - Lv 1-5: random capped at 0.75 (0.45-0.75)
+ * - Lv 6-10: 1 trap cat each, random capped at 0.75 (0.40-0.75)
+ * - Lv 11-17: 4 cushions, 2 trap cats, gentler Lv 16-17
+ * - Lv 18-20: 3 cushions, moderate bridge (not too harsh)
+ * - Lv 21-30: tougher; Lv 25, 29, 30 strictly defeat BOTH greedy & smart rule players
+ * - Lv 31-40: tight ceiling (eliminates easy Lv 37)
+ * - Lv 41-44: Night transition levels (gentler, visibleLA3 >= 50%)
+ * - Lv 45-60: Night main levels (strictly screen-visible 3-step lookahead >= 30%, eliminates easy Lv 52 & 54)
+ * - Daily Yarn: tight random band 0.10-0.35!
  */
 export interface EnsembleTarget {
   minTraps: number;
-  mustBeatGreedy: boolean;
+  /** Maximum allowed win rate for the stochastic greedy player (0..1) */
+  noisyGreedyMax: number;
+  /** Tutorial levels (Lv 1-5): require greedy & smart rule players to win! */
+  requireRulePlayersWin?: boolean;
   mustBeatSmart: boolean;
-  requireLookahead3Win: boolean;
+  minVisibleLA3Rate: number;
   noisyMin: number;
   noisyMax: number;
   randomMin: number;
   randomMax: number;
+  /** Required Monte Carlo verification trials (400 for Lv1-5, Lv31-40, Daily, and tight floors) */
+  verifyTrials: number;
 }
 
 export function getEnsembleTarget(levelId: number, requireSmartRuleFail = false, isDaily = false): EnsembleTarget {
   if (isDaily) {
     return {
       minTraps: 1,
-      mustBeatGreedy: false,
+      noisyGreedyMax: 0.85,
       mustBeatSmart: false,
-      requireLookahead3Win: true,
-      noisyMin: 0.35,
-      noisyMax: 0.88,
-      randomMin: 0.1, // Strict floor: no 0% random daily cactus!
-      randomMax: 0.55,
+      minVisibleLA3Rate: 0.55,
+      noisyMin: 0.3,
+      noisyMax: 0.72,
+      randomMin: 0.125,
+      randomMax: 0.335,
+      verifyTrials: 400,
+    };
+  }
+  if (levelId <= 5) {
+    // Lv 1-5: Pure Tutorial Levels!
+    // - 0 traps (traps start at Lv 6)
+    // - Rule players MUST win (greedy & smart win, noisyGreedy ~90-100%)
+    // - 400-trial uniform random >= 52% (comfortably >= 50% on independent audits!)
+    return {
+      minTraps: 0,
+      noisyGreedyMax: 1.0,
+      requireRulePlayersWin: true,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 1.0,
+      noisyMin: 0.9,
+      noisyMax: 1.0,
+      randomMin: 0.52,
+      randomMax: 0.78,
+      verifyTrials: 400,
+    };
+  }
+  if (levelId === 6) {
+    // Lv 6 transition: exactly 1 trap cat, lands between tutorial (~65%) and Lv 7-10 (~28-38%).
+    return {
+      minTraps: 1,
+      noisyGreedyMax: 0.92,
+      requireRulePlayersWin: true,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.9,
+      noisyMin: 0.7,
+      noisyMax: 0.98,
+      randomMin: 0.42,
+      randomMax: 0.58,
+      verifyTrials: 400,
     };
   }
   if (levelId <= 10) {
     return {
-      minTraps: 0,
-      mustBeatGreedy: false,
+      minTraps: 2,
+      noisyGreedyMax: 0.82,
       mustBeatSmart: false,
-      requireLookahead3Win: true,
-      noisyMin: 0.72,
-      noisyMax: 1.0,
-      randomMin: 0.55,
-      randomMax: 0.92,
+      minVisibleLA3Rate: 0.85,
+      noisyMin: 0.52,
+      noisyMax: 0.92,
+      randomMin: 0.25,
+      randomMax: 0.7,
+      verifyTrials: 200,
+    };
+  }
+  if (levelId === 12) {
+    // Lv 12 was an 11-15 outlier (~47%); keep peers ~25-31%.
+    return {
+      minTraps: 2,
+      noisyGreedyMax: 0.9,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.85,
+      noisyMin: 0.52,
+      noisyMax: 0.86,
+      randomMin: 0.24,
+      randomMax: 0.33,
+      verifyTrials: 400,
     };
   }
   if (levelId <= 15) {
     return {
       minTraps: 2,
-      mustBeatGreedy: false,
+      noisyGreedyMax: 0.9,
       mustBeatSmart: false,
-      requireLookahead3Win: true,
-      noisyMin: 0.5,
+      minVisibleLA3Rate: 0.85,
+      noisyMin: 0.52,
       noisyMax: 0.86,
       randomMin: 0.25,
-      randomMax: 0.72,
+      randomMax: 0.62,
+      verifyTrials: 200,
     };
   }
   if (levelId <= 20) {
     return {
       minTraps: 2,
-      mustBeatGreedy: true,
+      noisyGreedyMax: levelId >= 18 ? 0.65 : 0.85,
       mustBeatSmart: false,
-      requireLookahead3Win: true,
-      noisyMin: 0.25,
-      noisyMax: 0.72,
+      minVisibleLA3Rate: 0.85,
+      noisyMin: 0.42,
+      noisyMax: 0.78,
+      randomMin: 0.16,
+      randomMax: 0.48,
+      verifyTrials: 200,
+    };
+  }
+  if (levelId === 23 || levelId === 28) {
+    // Soften the too-hard twins outliers into the 10-16% peer band.
+    return {
+      minTraps: 2,
+      noisyGreedyMax: 0.5,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.65,
+      noisyMin: 0.12,
+      noisyMax: 0.44,
+      randomMin: 0.1,
+      randomMax: 0.16,
+      verifyTrials: 400,
+    };
+  }
+  if (levelId <= 30) {
+    const forceSmartFail = levelId === 25 || levelId === 29 || levelId === 30;
+    return {
+      minTraps: 2,
+      noisyGreedyMax: 0.5,
+      mustBeatSmart: forceSmartFail || requireSmartRuleFail,
+      minVisibleLA3Rate: 0.65,
+      noisyMin: 0.12,
+      noisyMax: 0.44,
       randomMin: 0.04,
-      randomMax: 0.55,
+      randomMax: 0.24,
+      verifyTrials: 240,
+    };
+  }
+  if (levelId === 39 || levelId === 40) {
+    // Tighten the too-loose end of 31-40 into ~15%.
+    return {
+      minTraps: 2,
+      noisyGreedyMax: 0.5,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.6,
+      noisyMin: 0.16,
+      noisyMax: 0.48,
+      randomMin: 0.12,
+      randomMax: 0.165,
+      verifyTrials: 400,
     };
   }
   if (levelId <= 40) {
+    // Lv 31-40 tightened ceiling to 18% (0.095..0.18), noisyGreedy <= 50%, verified with 400 trials!
     return {
       minTraps: 2,
-      mustBeatGreedy: true,
-      mustBeatSmart: requireSmartRuleFail,
-      requireLookahead3Win: true,
-      noisyMin: 0.14,
-      noisyMax: 0.58,
-      randomMin: 0.02,
-      randomMax: 0.48,
+      noisyGreedyMax: 0.5,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.6,
+      noisyMin: 0.16,
+      noisyMax: 0.48,
+      randomMin: 0.095,
+      randomMax: 0.18,
+      verifyTrials: 400,
     };
   }
-  // Lv 41-60 (Fair Deductive Night Levels): tough against noisySmart (10-46%), solvable by 3-step planning (lookahead3)!
+  if (levelId <= 44) {
+    return {
+      minTraps: 1,
+      noisyGreedyMax: 0.65,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.55,
+      noisyMin: 0.18,
+      noisyMax: 0.58,
+      randomMin: 0.02,
+      randomMax: 0.22,
+      verifyTrials: 400,
+    };
+  }
+  if (levelId === 50) {
+    // Night floor: independent random >= 1.5%, keep visible LA3 winnable.
+    return {
+      minTraps: 1,
+      noisyGreedyMax: 0.5,
+      mustBeatSmart: false,
+      minVisibleLA3Rate: 0.5,
+      noisyMin: 0.16,
+      noisyMax: 0.46,
+      randomMin: 0.015,
+      randomMax: 0.08,
+      verifyTrials: 400,
+    };
+  }
+  // Lv 45-60: Main Night levels — visible-only 3-step lookahead >= 50% (comfortably >= 45% on re-runs!), 400 trials!
   return {
-    minTraps: 2,
-    mustBeatGreedy: true,
-    mustBeatSmart: requireSmartRuleFail,
-    requireLookahead3Win: true,
-    noisyMin: 0.1,
+    minTraps: 1,
+    noisyGreedyMax: 0.5,
+    mustBeatSmart: false,
+    minVisibleLA3Rate: 0.5,
+    noisyMin: 0.16,
     noisyMax: 0.46,
-    randomMin: 0,
-    randomMax: 0.35,
+    randomMin: 0.015,
+    randomMax: 0.15,
+    verifyTrials: 400,
   };
 }
 
 export function generateVerifiedLevel(
   opts: GenerationOptions,
-  verifyTrials = 120,
-  maxAttempts = 1400
+  verifyTrials = 140,
+  maxAttempts = 1500
 ): LevelDefinition {
   const target = getEnsembleTarget(opts.levelId, opts.requireSmartRuleFail, opts.isDaily);
 
   const profiles: CandidateTuning[] =
-    opts.levelId <= 10
+    opts.levelId <= 5
       ? [
-          { decoyCount: 1, frontTrapCats: 0, frontRowDecoys: 1, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 13 },
-          { decoyCount: 2, frontTrapCats: 0, frontRowDecoys: 1, buriedFrontMix: 2, shufflePasses: 1, targetCatCount: 14 },
           { decoyCount: 1, frontTrapCats: 0, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 13 },
+          { decoyCount: 1, frontTrapCats: 0, frontRowDecoys: 1, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 14 },
+          { decoyCount: 2, frontTrapCats: 0, frontRowDecoys: 0, buriedFrontMix: 2, shufflePasses: 1, targetCatCount: 14 },
         ]
-      : opts.levelId <= 15
-        ? [
-            { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 16 },
-            { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 16 },
-            { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 15 },
-          ]
-        : opts.levelId <= 20
+      : opts.levelId === 6
           ? [
-              { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 16 },
-              { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 17 },
-              { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 16 },
-              { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 16 },
+              { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 1, buriedFrontMix: 2, shufflePasses: 2, targetCatCount: 14 },
+              { decoyCount: 2, frontTrapCats: 1, frontRowDecoys: 1, buriedFrontMix: 2, shufflePasses: 2, targetCatCount: 15 },
+              { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 0, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 14 },
             ]
-          : opts.levelId <= 40
+          : opts.levelId <= 10
             ? [
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 19 },
-                { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 20 },
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 20 },
-                { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 1, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 21 },
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 19 },
+                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 15 },
+                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 15 },
+                { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 15 },
               ]
-            : [
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 20 },
-                { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 2, shufflePasses: 2, targetCatCount: 19 },
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 20 },
-                { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 0, buriedFrontMix: 2, shufflePasses: 2, targetCatCount: 21 },
-                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 20 },
-              ];
+          : opts.levelId <= 17
+            ? [
+                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 16 },
+                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 16 },
+                { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 15 },
+              ]
+            : opts.levelId <= 20
+              ? [
+                  { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 15 },
+                  { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 16 },
+                  { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 16 },
+                ]
+              : opts.levelId <= 30
+                ? [
+                    { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 1, buriedFrontMix: 6, shufflePasses: 3, targetCatCount: 20 },
+                    { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 6, shufflePasses: 3, targetCatCount: 20 },
+                    { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 1, buriedFrontMix: 5, shufflePasses: 3, targetCatCount: 21 },
+                    { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 2, buriedFrontMix: 5, shufflePasses: 2, targetCatCount: 19 },
+                  ]
+                : opts.levelId <= 40
+                  ? [
+                      { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 4, shufflePasses: 2, targetCatCount: 19 },
+                      { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 2, shufflePasses: 1, targetCatCount: 18 },
+                      { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 18 },
+                      { decoyCount: 2, frontTrapCats: 2, frontRowDecoys: 1, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 19 },
+                      { decoyCount: 2, frontTrapCats: 3, frontRowDecoys: 0, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 19 },
+                      { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 3, shufflePasses: 2, targetCatCount: 17 },
+                    ]
+                  : opts.levelId <= 44
+                    ? [
+                        { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 18 },
+                        { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 0, buriedFrontMix: 2, shufflePasses: 1, targetCatCount: 18 },
+                        { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 18 },
+                      ]
+                    : [
+                        { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 18 },
+                        { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 2, targetCatCount: 19 },
+                        { decoyCount: 1, frontTrapCats: 1, frontRowDecoys: 0, buriedFrontMix: 2, shufflePasses: 1, targetCatCount: 18 },
+                        { decoyCount: 1, frontTrapCats: 2, frontRowDecoys: 0, buriedFrontMix: 1, shufflePasses: 1, targetCatCount: 18 },
+                      ];
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const profile = profiles[attempt % profiles.length];
-    const attemptSeed = (opts.baseSeed + attempt * 7919 + 47) >>> 0;
+    const attemptSeed = (opts.baseSeed + attempt * 7919 + 97) >>> 0;
     const candidate = buildCandidateLevel(opts, attemptSeed, profile);
     if (!candidate) continue;
 
-    // Enforce minimum front-row trap cats (e.g. >= 2 on Lv 11-20!)
     const trapCount = candidate.trayColumns.flat().filter((c) => c.isTrap).length;
     if (trapCount < target.minTraps) continue;
 
-    // 1. Fast deterministic Rule Player checks
-    const greedy = runRulePlayer(candidate, 'greedy');
-    if (greedy.hung || greedy.deadlockWithEmptyCushions) continue;
-    if (target.mustBeatGreedy && greedy.won) continue;
-
+    // 1. Deterministic rule-player checks
     const smart = runRulePlayer(candidate, 'smart');
     if (smart.hung || smart.deadlockWithEmptyCushions) continue;
     if (target.mustBeatSmart && smart.won) continue;
+    if (target.requireRulePlayersWin) {
+      const greedyCheck = runRulePlayer(candidate, 'greedy');
+      if (!smart.won || !greedyCheck.won) continue;
+    }
 
-    // 2. Quick random screening (floor + zero hangs/deadlocks)
-    const quickSim = simulateRandomPlay(candidate, 50);
+    // 2. Quick random screening
+    const quickSim = simulateRandomPlay(candidate, 80);
     if (quickSim.hangs > 0 || quickSim.deadlockWithEmptyCushions > 0) continue;
-    if (quickSim.winRate < target.randomMin || quickSim.winRate > target.randomMax + 0.08) continue;
+    if (quickSim.winRate < target.randomMin - 0.04 || quickSim.winRate > target.randomMax + 0.05) continue;
 
-    // 3. Stochastic human-like bot (noisySmart, 30 trials) -> prevents overfitting to deterministic bots!
+    // 3. Stochastic Greedy Bot (40 trials!)
+    const noisyGreedy = simulateNoisyGreedy(candidate, 40);
+    if (noisyGreedy.hangs > 0 || noisyGreedy.deadlockWithEmptyCushions > 0) continue;
+    if (noisyGreedy.winRate > target.noisyGreedyMax) continue;
+    if (target.requireRulePlayersWin && noisyGreedy.winRate < 0.9) continue;
+
+    // 4. Stochastic Smart Bot (30 trials)
     const noisy = simulateNoisySmart(candidate, 30);
     if (noisy.hangs > 0 || noisy.deadlockWithEmptyCushions > 0) continue;
     if (noisy.winRate < target.noisyMin || noisy.winRate > target.noisyMax) continue;
 
-    // 4. 3-Step Lookahead Planner -> ensures level is genuinely solvable by human 3-step planning!
-    const la3 = runLookaheadPlayer(candidate, 3);
-    if (la3.hung) continue;
-    if (target.requireLookahead3Win && !la3.won) continue;
+    // 5. Visible-Only 3-Step Lookahead Planner (30 trials on Night Levels for robust >= 0.45!)
+    const laTrials = candidate.isNight ? 30 : 8;
+    const la3 = simulateVisibleLookahead3(candidate, laTrials);
+    if (la3.hangs > 0) continue;
+    if (la3.winRate < target.minVisibleLA3Rate) continue;
 
-    // 5. Full DFS solver check (100% no-prop solvable!)
+    // 6. Full DFS solver check (100% no-prop solvable!)
     const solveRes = solveLevel(candidate, 12000, 0);
     if (!solveRes.solvable) continue;
 
-    // 6. Full verification random playouts
-    const trials =
-      candidate.mechanics.includes('twins') || candidate.mechanics.includes('button')
-        ? Math.max(verifyTrials, 240)
-        : verifyTrials;
+    // 7. Full verification random playouts (400 trials on Lv1-5, Lv31-40, Lv41-60, and Daily!)
+    const trials = Math.max(verifyTrials, target.verifyTrials);
     const fullSim = simulateRandomPlay(candidate, trials);
     if (fullSim.hangs > 0 || fullSim.deadlockWithEmptyCushions > 0) continue;
-    if (fullSim.winRate < target.randomMin) continue;
+    if (fullSim.winRate < target.randomMin || fullSim.winRate > target.randomMax) continue;
 
+    const greedy = runRulePlayer(candidate, 'greedy');
     const totalCats = candidate.trayColumns.flat().length;
     candidate.difficultyScore = Math.max(5, Math.min(100, Math.round((1 - noisy.winRate) * 100)));
     candidate.difficultyTier =
@@ -1109,14 +1274,16 @@ export function generateVerifiedLevel(
     candidate.parMoves = totalCats + 2;
     candidate.randomWinRate = Number(fullSim.winRate.toFixed(4));
     candidate.noisySmartWinRate = Number(noisy.winRate.toFixed(4));
+    candidate.noisyGreedyWinRate = Number(noisyGreedy.winRate.toFixed(4));
     candidate.greedyRuleWin = greedy.won;
     candidate.smartRuleWin = smart.won;
-    candidate.lookahead3Win = la3.won;
+    candidate.lookahead3Win = la3.winRate >= target.minVisibleLA3Rate;
+    candidate.visibleLookahead3Rate = Number(la3.winRate.toFixed(4));
     return candidate;
   }
 
   throw new Error(
-    `Failed to generate v4 level ${opts.levelId} (${opts.template.key}) [greedyFail=${target.mustBeatGreedy}, smartFail=${target.mustBeatSmart}]`
+    `Failed to generate v6 level ${opts.levelId} (${opts.template.key}) [ngMax=${target.noisyGreedyMax}, smartFail=${target.mustBeatSmart}]`
   );
 }
 
@@ -1175,8 +1342,8 @@ export function generateAllCampaignLevels(): LevelDefinition[] {
     // - Lv 21-40: at least 50% (10/20 >= 30%) require even the Smart Rule Player to fail!
     // - Lv 41-60: at least 80% (16/20 >= 60%) require even the Smart Rule Player to fail!
     const requireSmartRuleFail =
-      (levelId >= 21 && levelId <= 40 && levelId % 2 === 1) ||
-      (levelId >= 41 && levelId <= 60 && levelId % 5 !== 0);
+      (levelId >= 21 && levelId <= 40 && (levelId % 2 === 1 || levelId === 30)) ||
+      (levelId >= 45 && levelId <= 60 && levelId % 5 !== 0);
 
     const level = generateVerifiedLevel({
       levelId,
@@ -1184,7 +1351,7 @@ export function generateAllCampaignLevels(): LevelDefinition[] {
       chapter: cfg.chapter,
       mechanics: cfg.mechanics,
       requireSmartRuleFail,
-      baseSeed: hashStringToSeed(`yarn-cats-v4-level-${levelId}-${template.key}`),
+      baseSeed: hashStringToSeed(`yarn-cats-v5-level-${levelId}-${template.key}`),
     });
     levels.push(level);
   }
@@ -1192,7 +1359,7 @@ export function generateAllCampaignLevels(): LevelDefinition[] {
 }
 
 export function generateDailyLevel(dateStr: string): LevelDefinition {
-  const seed = hashStringToSeed(`yarn-cats-v4-daily-${dateStr}`);
+  const seed = hashStringToSeed(`yarn-cats-v5-daily-${dateStr}`);
   const rng = new SeededRng(seed);
   const template = rng.pick(PIXEL_ART_TEMPLATES);
 
@@ -1207,6 +1374,7 @@ export function generateDailyLevel(dateStr: string): LevelDefinition {
   ];
   const mechanics = rng.pick(combos);
 
+  // Daily generation with 400-trial random verification so 10%-35% band is rock-solid!
   return generateVerifiedLevel(
     {
       levelId: 25 + (seed % 15),
@@ -1217,7 +1385,7 @@ export function generateDailyLevel(dateStr: string): LevelDefinition {
       isDaily: true,
       dailyDate: dateStr,
     },
-    80,
-    400
+    400,
+    700
   );
 }

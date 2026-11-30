@@ -14,7 +14,7 @@ import {
   hasAnyPullableCatOnCushions,
   isCellLitInNight,
   placeTrayCatOnCushion,
-  resolveActiveBellFocus,
+  syncBellFocus,
   type PickError,
   type SimBoard,
 } from './rules';
@@ -152,19 +152,11 @@ export class GameEngine {
     return countRemainingPulls(this.state.cells);
   }
 
+  /**
+   * PURE READ-ONLY QUERY (zero side effects!):
+   * Reads illumination directly from current state.bellFocus without mutating state.
+   */
   public isCellLit(row: number, col: number): boolean {
-    if (this.state.level.isNight) {
-      const trayEmpty = this.state.trayColumns.every((c) => c.length === 0);
-      this.state.bellFocus = resolveActiveBellFocus(
-        this.state.cells,
-        this.state.level.rows,
-        this.state.level.cols,
-        this.state.cushions,
-        this.state.bellFocus,
-        this.state.dog,
-        trayEmpty
-      );
-    }
     return isCellLitInNight(
       this.state.level.isNight,
       this.state.level.rows,
@@ -195,6 +187,7 @@ export class GameEngine {
       this.emitPickErrorToast(res.reason);
       return false;
     }
+    this.state.bellFocus = board.bellFocus;
 
     if (usingWand) {
       if (consumeProp && !consumeProp('wand')) {
@@ -257,6 +250,10 @@ export class GameEngine {
     this.state.cushions.push(null);
     this.state.propsUsed += 1;
     this.state.activePropMode = null;
+
+    const boardAfterSnip = this.asSimBoard();
+    syncBellFocus(boardAfterSnip);
+    this.state.bellFocus = boardAfterSnip.bellFocus;
 
     this.emit({ type: 'catnipAdd', newCushionIndex: this.state.cushions.length - 1 });
     this.emit({ type: 'stateChange' });
@@ -356,6 +353,10 @@ export class GameEngine {
     this.state.propsUsed += 1;
     this.state.activePropMode = null;
 
+    const boardAfterSnip = this.asSimBoard();
+    syncBellFocus(boardAfterSnip);
+    this.state.bellFocus = boardAfterSnip.bellFocus;
+
     this.pendingPlacedIds.clear();
     this.pendingPulledIds.clear();
     this.pendingIsPlacementTurn = false;
@@ -430,6 +431,10 @@ export class GameEngine {
       returned++;
     }
 
+    const boardAfterRevive = this.asSimBoard();
+    syncBellFocus(boardAfterRevive);
+    this.state.bellFocus = boardAfterRevive.bellFocus;
+
     this.emit({ type: 'revive', returnedCount: returned });
     this.emit({ type: 'stateChange' });
     return true;
@@ -487,11 +492,13 @@ export class GameEngine {
         let shouldRestartAfterCooldown = false;
 
         if (this.pendingIsPlacementTurn) {
+          const finBoard = this.asSimBoard();
           const { newlyAngryIds, cooledDownIds } = finalizeTurnSleepStates(
-            this.asSimBoard(),
+            finBoard,
             this.pendingPlacedIds,
             this.pendingPulledIds
           );
+          this.state.bellFocus = finBoard.bellFocus;
           if (newlyAngryIds.length > 0) {
             // Each angry cat adds frustration penalty moves toward parMoves!
             this.state.movesCount += newlyAngryIds.length * this.state.level.angryDuration;
@@ -500,9 +507,8 @@ export class GameEngine {
           }
           this.pendingIsPlacementTurn = false;
 
-          // BUG FIX: If a cat just finished angry cooldown and can NOW pull,
-          // IMMEDIATELY restart the pull loop so full cushions NEVER freeze in 'playing'!
-          if (cooledDownIds.length > 0 && hasAnyPullableCatOnCushions(this.asSimBoard())) {
+          // Restart pull loop if any cat finished angry cooldown OR got illuminated by bell drift!
+          if (hasAnyPullableCatOnCushions(this.asSimBoard())) {
             shouldRestartAfterCooldown = true;
           }
         } else {

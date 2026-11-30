@@ -8,13 +8,14 @@ import {
   evaluateBoardStatus,
   getPullableCellsForCat,
   getValidFrontRowMoves,
+  isCellLitInNight,
   isTrayCatColorVisible,
   placeTrayCatOnCushion,
   resolveTurnSync,
   type SimBoard,
 } from './rules';
 import { SeededRng } from './rng';
-import type { LevelDefinition } from './types';
+import type { LevelDefinition, YarnColorId } from './types';
 
 export interface RandomSimResult {
   trials: number;
@@ -165,6 +166,102 @@ export function runRulePlayer(level: LevelDefinition, mode: 'greedy' | 'smart'):
 }
 
 /**
+ * Stochastic Greedy Bot ('noisyGreedy'):
+ * Replaces single brittle deterministic greedy checks!
+ * Represents a player who looks for visible matching front-row colors with random tie-breaking &
+ * score noise (±55), so levels cannot overfit to a single deterministic tie-break order.
+ */
+export function simulateNoisyGreedy(
+  level: LevelDefinition,
+  trials = 30,
+  seedOffset = 0x7f4a7c15
+): RandomSimResult {
+  let wins = 0;
+  let losses = 0;
+  let deadlockWithEmptyCushions = 0;
+  let fullCushionLosses = 0;
+  let hangs = 0;
+
+  const rng = new SeededRng((level.seed ^ seedOffset) >>> 0);
+
+  for (let t = 0; t < trials; t++) {
+    const sim = createSimBoard(level, level.defaultCushions);
+    let finished = false;
+
+    for (let guard = 0; guard < 160; guard++) {
+      const status = evaluateBoardStatus(sim);
+      if (status === 'won') {
+        wins++;
+        finished = true;
+        break;
+      }
+      if (status === 'lost') {
+        losses++;
+        if (sim.cushions.some((c) => c === null)) deadlockWithEmptyCushions++;
+        else fullCushionLosses++;
+        finished = true;
+        break;
+      }
+
+      const validCols = getValidFrontRowMoves(sim);
+      if (validCols.length === 0) {
+        hangs++;
+        finished = true;
+        break;
+      }
+
+      // Among legal front-row cats, prefer Brave Cat if dog active, else pick among visible matching colors with jitter
+      let pick = validCols[0];
+      const braveCol = sim.dog?.active
+        ? validCols.find((col) => sim.trayColumns[col][0].isBrave)
+        : undefined;
+
+      if (braveCol !== undefined) {
+        pick = braveCol;
+      } else {
+        const matchingCols: Array<{ col: number; base: number }> = [];
+        for (const col of validCols) {
+          const cat = sim.trayColumns[col][0];
+          if (!isTrayCatColorVisible(sim, 0, cat.color)) continue;
+          const pullable = getPullableCellsForCat(sim, cat);
+          const visPulls = pullable.reduce((s, c) => s + c.layers, 0);
+          if (visPulls > 0) {
+            matchingCols.push({ col, base: visPulls * 5 + cat.capacity * 4 });
+          }
+        }
+
+        if (matchingCols.length > 0) {
+          let bestScore = Number.NEGATIVE_INFINITY;
+          for (const item of matchingCols) {
+            const sc = item.base + (rng.next() - 0.5) * 65;
+            if (sc > bestScore) {
+              bestScore = sc;
+              pick = item.col;
+            }
+          }
+        } else {
+          pick = rng.pick(validCols);
+        }
+      }
+
+      const placed = placeTrayCatOnCushion(sim, pick, 0, false);
+      resolveTurnSync(sim, new Set(placed.placed.map((p) => p.cat.id)));
+    }
+    if (!finished) hangs++;
+  }
+
+  return {
+    trials,
+    wins,
+    losses,
+    deadlockWithEmptyCushions,
+    fullCushionLosses,
+    hangs,
+    winRate: trials > 0 ? wins / trials : 0,
+  };
+}
+
+/**
  * Stochastic Human-Like Heuristic Bot ('noisySmart'):
  * Eliminates single-bot overfitting by adding controlled decision noise across `trials` runs!
  * ~72% follows smart heuristic with score noise, ~18% acts slightly greedy/impulsive, ~10% explores another legal move.
@@ -243,94 +340,216 @@ export function simulateNoisySmart(
 }
 
 /**
- * 3-Step Lookahead Planning Bot ('lookahead3'):
- * Mirrors a strong human player who plans 3 moves ahead to verify fair skill-solvability!
+ * Builds a strictly screen-visible belief board for Lookahead-3 planning:
+ * - On Night Levels: unlit stitches are masked out (cannot be peeked!), unrevealed front-row
+ *   cats get a masked placeholder color (cannot magically match stitches during lookahead!),
+ *   and back-row cats (row >= 1) are masked!
+ * - On Lv 31+ (visibleTrayRows = 2): rows >= 2 in the tray are masked!
  */
-export function runLookaheadPlayer(level: LevelDefinition, maxDepth = 3): RulePlayerResult {
-  const sim = createSimBoard(level, level.defaultCushions);
-  let moves = 0;
+const UNKNOWN_CELL_COLOR = '__hidden_cell__' as YarnColorId;
+const UNKNOWN_CAT_COLOR = '__hidden_cat__' as YarnColorId;
 
-  function evalState(b: SimBoard): number {
+function maskBoardForVisiblePlanning(realBoard: SimBoard, visibleTrayRows: number): SimBoard {
+  const belief = cloneSimBoard(realBoard);
+
+  if (belief.isNight) {
+    // Mask all unlit stitches on the hoop with UNKNOWN_CELL_COLOR (distinct from UNKNOWN_CAT_COLOR!)
+    for (const cell of belief.cells) {
+      if (cell.kind === 'yarn' && cell.layers > 0) {
+        const lit = isCellLitInNight(
+          true,
+          belief.rows,
+          belief.cols,
+          belief.cushions,
+          belief.bellFocus,
+          cell.row,
+          cell.col
+        );
+        if (!lit) {
+          cell.color = UNKNOWN_CELL_COLOR;
+        }
+      }
+    }
+
+    // Mask tray cats whose colors are NOT visible on screen!
+    for (let col = 0; col < belief.trayColumns.length; col++) {
+      for (let row = 0; row < belief.trayColumns[col].length; row++) {
+        const cat = belief.trayColumns[col][row];
+        if (!isTrayCatColorVisible(realBoard, row, cat.color)) {
+          cat.color = UNKNOWN_CAT_COLOR;
+          if (row >= 1) {
+            cat.capacity = 5;
+            cat.remaining = 5;
+          }
+        }
+      }
+    }
+  } else if (visibleTrayRows < 4) {
+    // Daytime Lv 31-40: mask hidden tray rows >= visibleTrayRows
+    for (let col = 0; col < belief.trayColumns.length; col++) {
+      for (let row = visibleTrayRows; row < belief.trayColumns[col].length; row++) {
+        const cat = belief.trayColumns[col][row];
+        cat.color = UNKNOWN_CAT_COLOR;
+      }
+    }
+  }
+
+  return belief;
+}
+
+/**
+ * Visible-Only 3-Step Lookahead Planner:
+ * Strictly reads ONLY colors visible on screen (NEVER peeks at unlit stitches or hidden cat colors!).
+ * Runs `trials` games (breaking ties among equally-unknown hidden cats randomly) to measure
+ * a true honest win rate on Night Levels (>= 30% required!) and Daytime Levels.
+ */
+export function simulateVisibleLookahead3(
+  level: LevelDefinition,
+  trials = 20,
+  seedOffset = 0x243f6a88
+): RandomSimResult {
+  let wins = 0;
+  let losses = 0;
+  let deadlockWithEmptyCushions = 0;
+  let fullCushionLosses = 0;
+  let hangs = 0;
+
+  const rng = new SeededRng((level.seed ^ seedOffset) >>> 0);
+  const visibleRows = level.visibleTrayRows ?? 4;
+
+  function evalBelief(b: SimBoard): number {
     const st = evaluateBoardStatus(b);
     if (st === 'won') return 100000;
-    if (st === 'lost') return -100000;
+    if (st === 'lost') return -400;
 
     const remPulls = countRemainingPulls(b.cells);
     const freeCushions = b.cushions.filter((c) => c === null).length;
     const angryCount = b.cushions.filter((c) => c && c.state === 'angry').length;
     const sleepRisk = b.cushions.reduce((s, c) => s + (c ? c.sleepTurns : 0), 0);
+    // Penalize stranding high-remaining cats on cushions (helps LA3 avoid big appetite traps!)
+    const strandedRemPenalty = b.cushions.reduce((s, c) => s + (c ? c.remaining * 12 : 0), 0);
     const dogPenalty = b.dog?.active ? -18 : 0;
     const lockedCount = b.trayColumns.flat().filter((c) => !c.unlocked).length;
 
     return (
-      -remPulls * 12 +
-      freeCushions * 48 -
-      angryCount * 55 -
-      sleepRisk * 10 -
+      -remPulls * 18 +
+      freeCushions * 95 -
+      angryCount * 65 -
+      sleepRisk * 14 -
+      strandedRemPenalty -
       lockedCount * 15 +
       dogPenalty
     );
   }
 
-  function searchBestScore(b: SimBoard, depth: number): number {
+  function searchBelief(b: SimBoard, depth: number): number {
     const st = evaluateBoardStatus(b);
-    if (st === 'won') return 100000 + depth * 1000;
-    if (st === 'lost') return -100000 - depth * 1000;
-    if (depth === 0) return evalState(b);
+    if (st === 'won') return 100000 + depth * 2000;
+    // In deep masked belief, hitting full cushions is only a soft penalty (-400),
+    // NOT -100000, so it never wipes out real Move-1 progress!
+    if (st === 'lost') return -400 - countRemainingPulls(b.cells) * 18;
+    const here = evalBelief(b);
+    if (depth === 0) return here;
 
     const validCols = getValidFrontRowMoves(b);
-    if (validCols.length === 0) return -100000;
+    if (validCols.length === 0) return -400 - countRemainingPulls(b.cells) * 18;
 
-    let best = Number.NEGATIVE_INFINITY;
+    let bestNext = Number.NEGATIVE_INFINITY;
     for (const col of validCols) {
       const next = cloneSimBoard(b);
       const placed = placeTrayCatOnCushion(next, col, 0, false);
       if (!placed.ok) continue;
       resolveTurnSync(next, new Set(placed.placed.map((p) => p.cat.id)));
-      const sc = searchBestScore(next, depth - 1);
-      if (sc > best) best = sc;
-      if (best >= 100000) break;
+      const sc = searchBelief(next, depth - 1);
+      if (sc > bestNext) bestNext = sc;
+      if (bestNext >= 100000) break;
     }
-    return best;
+    if (bestNext >= 90000) return bestNext;
+    return here * 0.5 + bestNext * 0.5;
   }
 
-  for (let guard = 0; guard < 160; guard++) {
-    const status = evaluateBoardStatus(sim);
-    if (status === 'won') {
-      return { won: true, moves, deadlockWithEmptyCushions: false, hung: false };
-    }
-    if (status === 'lost') {
-      return { won: false, moves, deadlockWithEmptyCushions: sim.cushions.some((c) => c === null), hung: false };
-    }
+  for (let t = 0; t < trials; t++) {
+    const realSim = createSimBoard(level, level.defaultCushions);
+    let finished = false;
 
-    const validCols = getValidFrontRowMoves(sim);
-    if (validCols.length === 0) {
-      return { won: false, moves, deadlockWithEmptyCushions: sim.cushions.some((c) => c === null), hung: false };
-    }
-
-    let bestCol = validCols[0];
-    let bestVal = Number.NEGATIVE_INFINITY;
-    for (const col of validCols) {
-      const next = cloneSimBoard(sim);
-      const placed = placeTrayCatOnCushion(next, col, 0, false);
-      if (!placed.ok) continue;
-      resolveTurnSync(next, new Set(placed.placed.map((p) => p.cat.id)));
-      const val = searchBestScore(next, maxDepth - 1);
-      if (val > bestVal) {
-        bestVal = val;
-        bestCol = col;
+    for (let guard = 0; guard < 160; guard++) {
+      const status = evaluateBoardStatus(realSim);
+      if (status === 'won') {
+        wins++;
+        finished = true;
+        break;
       }
-    }
+      if (status === 'lost') {
+        losses++;
+        if (realSim.cushions.some((c) => c === null)) deadlockWithEmptyCushions++;
+        else fullCushionLosses++;
+        finished = true;
+        break;
+      }
 
-    const placed = placeTrayCatOnCushion(sim, bestCol, 0, false);
-    if (!placed.ok) {
-      return { won: false, moves, deadlockWithEmptyCushions: true, hung: false };
+      const validCols = getValidFrontRowMoves(realSim);
+      if (validCols.length === 0) {
+        hangs++;
+        finished = true;
+        break;
+      }
+
+      // Plan 3 steps ahead STRICTLY on the masked screen-visible belief board!
+      const belief = maskBoardForVisiblePlanning(realSim, visibleRows);
+      let bestVal = Number.NEGATIVE_INFINITY;
+      let tiedBestCols: number[] = [];
+
+      for (const col of validCols) {
+        const nextBelief = cloneSimBoard(belief);
+        const placed = placeTrayCatOnCushion(nextBelief, col, 0, false);
+        if (!placed.ok) continue;
+        resolveTurnSync(nextBelief, new Set(placed.placed.map((p) => p.cat.id)));
+        // Immediate 1-move defeat is still strictly avoided (-100000)!
+        const immediateSt = evaluateBoardStatus(nextBelief);
+        const val = immediateSt === 'lost' ? -100000 : searchBelief(nextBelief, 2);
+
+        if (val > bestVal + 0.001) {
+          bestVal = val;
+          tiedBestCols = [col];
+        } else if (Math.abs(val - bestVal) <= 0.001) {
+          tiedBestCols.push(col);
+        }
+      }
+
+      const chosenCol = tiedBestCols.length > 0 ? rng.pick(tiedBestCols) : validCols[0];
+      const realPlaced = placeTrayCatOnCushion(realSim, chosenCol, 0, false);
+      if (!realPlaced.ok) {
+        hangs++;
+        finished = true;
+        break;
+      }
+      resolveTurnSync(realSim, new Set(realPlaced.placed.map((p) => p.cat.id)));
     }
-    moves++;
-    resolveTurnSync(sim, new Set(placed.placed.map((p) => p.cat.id)));
+    if (!finished) hangs++;
   }
 
-  return { won: false, moves, deadlockWithEmptyCushions: false, hung: true };
+  return {
+    trials,
+    wins,
+    losses,
+    deadlockWithEmptyCushions,
+    fullCushionLosses,
+    hangs,
+    winRate: trials > 0 ? wins / trials : 0,
+  };
+}
+
+/**
+ * Single-run deterministic wrapper (calls visible-only 3-step lookahead).
+ */
+export function runLookaheadPlayer(level: LevelDefinition, maxDepth = 3): RulePlayerResult {
+  const res = simulateVisibleLookahead3(level, 1, 0x243f6a88 + maxDepth);
+  return {
+    won: res.wins > 0,
+    moves: 0,
+    deadlockWithEmptyCushions: res.deadlockWithEmptyCushions > 0,
+    hung: res.hangs > 0,
+  };
 }
 
 /**

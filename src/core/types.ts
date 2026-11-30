@@ -107,12 +107,16 @@ export interface LevelDefinition {
   randomWinRate: number;
   /** Stochastic human-like heuristic bot win rate (0..1) */
   noisySmartWinRate: number;
+  /** Stochastic greedy bot win rate (0..1) */
+  noisyGreedyWinRate?: number;
   /** Whether the greedy rule player cleared on first try */
   greedyRuleWin: boolean;
   /** Whether the smart exact-clear rule player cleared on first try */
   smartRuleWin: boolean;
   /** Whether the 3-step lookahead planner cleared */
   lookahead3Win: boolean;
+  /** Screen-visible-only 3-step lookahead win rate (0..1) */
+  visibleLookahead3Rate?: number;
   /** Seed used for reproducibility */
   seed: number;
   /** True if generated for Daily Yarn */

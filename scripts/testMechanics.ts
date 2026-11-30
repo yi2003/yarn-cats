@@ -156,6 +156,18 @@ const levels: LevelDefinition[] = JSON.parse(
   board.cushions[2] = { id: 'c2', color: 'pink', capacity: 3, remaining: 3, unlocked: true, state: 'sleeping', pulledCount: 0, sleepTurns: 0, angryTurnsLeft: 0 };
   const l3 = getNightBellLamps(board.rows, board.cols, board.cushions, board.bellFocus);
   assert.equal(l3[0].radius, 3.5);
+
+  // PURITY TEST: getPullableCellsForCat MUST NEVER mutate board.bellFocus!
+  const beforeFocus = { ...board.bellFocus! };
+  // Move bellFocus to an empty corner far away from yarn, call getPullableCellsForCat -> bellFocus MUST stay unchanged!
+  board.bellFocus = { row: 0, col: 0 };
+  getPullableCellsForCat(board, board.cushions[0]!);
+  assert.deepEqual(
+    board.bellFocus,
+    { row: 0, col: 0 },
+    'getPullableCellsForCat MUST be a pure query and never mutate bellFocus!'
+  );
+  board.bellFocus = beforeFocus;
 }
 
 // 4. Test Lv 31+ visibleTrayRows = 2, Par = catCount + 2, 5 Lives, 3-Attempt 3-Star Cap
@@ -183,31 +195,31 @@ const levels: LevelDefinition[] = JSON.parse(
 }
 
 // 5. Stress-test 12,000 random games across all 60 levels:
-//    - MUST have ZERO hangs (angry-cooldown bug completely eliminated!)
-//    - MUST have ZERO button/locked deadlocks (only ultra-rare <0.1% legitimate 1-slot-left Twin losses allowed, which cleanly trigger 'lost')
+//    - MUST have ZERO hangs (0 / 12,000!)
+//    - Empty-cushion defeats may ONLY occur from legitimate Twin 1-slot or Strict-Knot (rem=1 vs knot=2) rules!
 {
   let totalGames = 0;
   let totalHangs = 0;
-  let totalTwinOneSlotLosses = 0;
+  let totalLegitPartialLosses = 0;
   for (const lvl of levels) {
     const res = simulateRandomPlay(lvl, 200, 0x12345678);
     totalGames += res.trials;
     totalHangs += res.hangs;
     if (res.deadlockWithEmptyCushions > 0) {
       assert.ok(
-        lvl.mechanics.includes('twins'),
-        `Non-twin Lv.${lvl.id} must have 0 empty-cushion losses, got ${res.deadlockWithEmptyCushions}`
+        lvl.mechanics.includes('twins') || (lvl.strictKnots && lvl.mechanics.includes('knotted')),
+        `Lv.${lvl.id} without twins/strictKnots must have 0 empty-cushion losses, got ${res.deadlockWithEmptyCushions}`
       );
-      totalTwinOneSlotLosses += res.deadlockWithEmptyCushions;
+      totalLegitPartialLosses += res.deadlockWithEmptyCushions;
     }
   }
   assert.equal(totalHangs, 0, `Expected 0 hangs across ${totalGames} games, got ${totalHangs}`);
   assert.ok(
-    totalTwinOneSlotLosses <= 10,
-    `Expected ultra-rare twin 1-slot losses, got ${totalTwinOneSlotLosses}/${totalGames}`
+    totalLegitPartialLosses <= 30,
+    `Expected ultra-rare twin/strict-knot partial-cushion defeats, got ${totalLegitPartialLosses}/${totalGames}`
   );
   console.log(
-    `Stress test PASSED: ${totalGames} games across 60 levels -> 0 hangs, 0 button deadlocks (${totalTwinOneSlotLosses} clean 1-slot Twin defeats)!`
+    `Stress test PASSED: ${totalGames} games across 60 levels -> 0 hangs (${totalLegitPartialLosses} clean Twin/Strict-Knot defeats)!`
   );
 }
 
