@@ -1,4 +1,5 @@
 import levelsJson from '../data/levels.json';
+import { track } from '@vercel/analytics';
 import { SoundManager } from '../core/audio';
 import { CAT_HATS, CAT_SKINS } from '../core/colors';
 import { GameEngine } from '../core/engine';
@@ -159,6 +160,12 @@ export class YarnCatsApp {
       return;
     }
 
+    track('level_start', {
+      level_id: level.id,
+      chapter: level.chapter,
+      is_daily: Boolean(level.isDaily)
+    });
+
     this.cleanupRenderers();
     this.modal = null;
     this.screen = 'game';
@@ -198,6 +205,14 @@ export class YarnCatsApp {
           st.level.dailyDate,
           st.level.names
         );
+        track('level_complete', {
+          level_id: st.level.id,
+          chapter: st.level.chapter,
+          stars,
+          moves: st.movesCount,
+          is_daily: Boolean(st.level.isDaily),
+          first_clear: rec.isFirstClear
+        });
         window.setTimeout(() => {
           if (this.screen === 'game' && this.engine?.state.status === 'won') {
             this.modal = {
@@ -386,6 +401,7 @@ export class YarnCatsApp {
     ctaGrid.querySelector('#btn-play-daily')!.addEventListener('click', () => {
       this.sound.playClick();
       this.activeTab = 'daily';
+      track('daily_puzzle_view');
       this.render();
     });
 
@@ -550,6 +566,7 @@ export class YarnCatsApp {
       btn.addEventListener('click', () => {
         this.sound.playClick();
         this.activeChapter = ch;
+        track('chapter_view', { chapter: ch });
         this.render();
       });
       chTabs.appendChild(btn);
